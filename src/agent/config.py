@@ -38,6 +38,9 @@ class Settings:
     agy_effort: str | None = None  # low | medium | high (agy --effort)
     # 멀티 사용자: 가족 프로필은 소유자 agy 토큰을 복사하지 않는다 / 모두 쓰는 공용 폴더
     agy_own_token: bool = False
+    # 가족은 claude 대신 자기 agy 계정의 Gemini(아르곤)를 쓴다: 외부 텍스트 처리(격리 실행) / --deep
+    family_model: str = "gemini-4-argon-low"
+    family_deep_model: str = "gemini-4-argon-high"
     shared: Path | None = None
     # 문서 색인: 원본은 제자리에 두고 요약본만 Vault/_Extracted 에 만든다
     doc_sources: tuple[Path, ...] = ()
@@ -60,6 +63,8 @@ class Settings:
             agy_home=Path(env("AGENT_AGY_HOME") or "~/agent/data/agy-home").expanduser().resolve(),
             agy_bwrap=(env("AGENT_AGY_BWRAP") or "1") != "0",
             agy_effort=env("AGENT_AGY_EFFORT") or None,
+            family_model=env("AGENT_FAMILY_MODEL") or "gemini-4-argon-low",
+            family_deep_model=env("AGENT_FAMILY_DEEP_MODEL") or "gemini-4-argon-high",
             doc_sources=tuple(
                 Path(p).expanduser().resolve()
                 for p in _split(env("AGENT_DOC_SOURCES")) or ["~/Documents", str(vault / "_Assets")]

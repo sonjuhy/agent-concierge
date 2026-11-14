@@ -10,6 +10,7 @@ agy:    "agy 로그인" → 서버가 가상 터미널(pty)에서 그 사람의 
 
 from __future__ import annotations
 
+import html
 import os
 import pty
 import re
@@ -27,7 +28,21 @@ from agent.tools.google_auth import CLIENT_FILE, PORT, SCOPES
 LOGIN_TTL = 600
 GOOGLE_CMD_RE = re.compile(r"^\s*(구글|google)\s*(로그인|연결|login)\s*$", re.I)
 AGY_CMD_RE = re.compile(r"^\s*(agy|gemini|제미나이)\s*(로그인|연결|login)\s*$", re.I)
-REDIRECT_RE = re.compile(r"https?://localhost:\d+/\?\S*code=\S+")
+# 주소창은 http:// 를 숨기기도 하고, Slack 은 주소를 <…> 로 감싸고 & 를 &amp; 로 바꿔 보낸다 → 느슨하게 받는다
+REDIRECT_RE = re.compile(r"(?:https?://)?(?:localhost|127\.0\.0\.1)(?::\d+)?/?\?[^\s<>|]*code=[^\s<>|]+")
+# 로그인 대기 중에 온, 코드가 빠진 localhost 주소 (화면에 '…' 로 줄여진 주소를 복사한 경우)
+PARTIAL_RE = re.compile(r"(?:localhost|127\.0\.0\.1)(?::\d+)?/?\?")
+COPY_HELP = ("보내 주신 주소에 인증 코드(`code=…`)가 없어요. 화면에 `…` 로 줄여진 주소를 복사하면 그래요.\n"
+             "*주소창을 한 번 눌러 주소 전체를 선택한 뒤 복사*해서 다시 보내 주세요 "
+             "(휴대폰: 주소창을 누르고 → 복사 아이콘). 10분이 지났으면 `구글 로그인`부터 다시 해 주세요.")
+
+
+def normalize_redirect(text: str) -> str:
+    """붙여넣은 주소에서 질의 부분만 꺼내 oauthlib 이 읽을 수 있는 주소로 만든다."""
+    m = REDIRECT_RE.search(html.unescape(text))
+    if not m:
+        raise ValueError("주소에서 인증 코드를 찾지 못했어요.")
+    return f"https://localhost:{PORT}/?" + m.group(0).split("?", 1)[1]
 URL_RE = re.compile(r"https://accounts\.google\.com/\S+")
 
 
@@ -49,7 +64,7 @@ def google_finish(state_store: dict, user: str, redirect: str, token_file: Path)
     flow.redirect_uri = f"http://localhost:{PORT}/"
     os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")  # Google 이 권한 순서를 바꿔 돌려줘도 허용
     # oauthlib 은 http 리디렉션을 거부하므로 localhost 주소를 https 로 바꿔 코드만 읽게 한다
-    flow.fetch_token(authorization_response=redirect.strip().replace("http://", "https://", 1))
+    flow.fetch_token(authorization_response=normalize_redirect(redirect))
     creds = flow.credentials
     token_file.parent.mkdir(parents=True, exist_ok=True)
     tmp = token_file.with_suffix(".tmp")

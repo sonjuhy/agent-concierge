@@ -122,6 +122,61 @@ def prepare(home: Path, vault: Path, agy_binary: str, use_bwrap: bool, *, own_to
     return [], {"HOME": str(home)}
 
 
+class NoIsolation(NotLoggedIn):
+    """bwrap 을 꺼 둬서 격리 실행을 할 수 없다. 호출부는 로그인 전과 똑같이 그 기능을 건너뛴다."""
+
+
+# ---- 격리 실행: 외부 텍스트(메일·사진·오염된 대화)를 가족의 agy 로 처리할 때 ----
+# 실측(2026-11-14, agy 1.5.8): 아래 구성에서 read_file·write_file·셸은 "Matches user-configured deny rule" 로 막히고,
+# 파일시스템에는 agy 실행 파일·시스템 라이브러리·작업 폴더(사진)만 보인다. Vault·실제 홈·다른 사람 폴더는 아예 없다.
+# 끌 수 없는 것: search_web, 하위 에이전트, schedule (프로세스와 함께 끝난다). 읽을 파일이 없으므로 새어 나갈 수 있는 것은
+# 그 프롬프트에 들어 있는 글(= 처리 중인 메일·사진 내용)이 검색어로 쓰이는 정도다. 도구가 아예 없는 claude 보다는 약하다.
+SANDBOX = "@SANDBOX@"  # run_cli 가 실행마다 만든 임시 폴더로 바꾼다
+WORK = "/tmp/work"
+
+
+def isolated_settings(home: Path) -> dict:
+    return {"permissions": {"allow": [], "ask": [], "deny": [
+        "command(*)", "read_url(*)", "execute_url(*)", "mcp(*)", f"read_file({home})", "write_file(/)"]}}
+
+
+def prepare_isolated(home: Path, agy_binary: str, use_bwrap: bool = True) -> tuple[list[str], list[str]]:
+    """격리 실행용 (wrapper, extra_args). 설정은 --settings 로 이 실행에만 준다 (프로필의 settings.json 은 건드리지 않아
+    같은 사람의 일반 대화와 동시에 돌아도 섞이지 않는다)."""
+    if not (settings_path(home).parent / TOKEN_NAME).exists():
+        raise NotLoggedIn(f"agy 로그인이 필요합니다 (프로필: {home})")
+    if not use_bwrap:
+        raise NoIsolation("격리 실행에는 bwrap 이 필요합니다 (AGENT_AGY_BWRAP=1)")
+    found = Path(shutil.which(agy_binary) or agy_binary).absolute()
+    agy = str(found.resolve())
+    link = ["--symlink", agy, str(found)] if str(found) != agy else []  # PATH 에서 찾은 자리가 링크였다면 그 자리도
+    etc = [a for f in ("/etc/hosts", "/etc/nsswitch.conf", "/etc/passwd") if Path(f).exists() for a in ("--ro-bind", f, f)]
+    wrapper = [
+        "bwrap",
+        "--tmpfs", "/",
+        "--ro-bind", "/usr", "/usr",
+        "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
+        "--ro-bind", "/etc/ssl", "/etc/ssl",
+        "--ro-bind", str(Path("/etc/resolv.conf").resolve()), "/etc/resolv.conf",
+        *etc,
+        "--dev", "/dev",
+        "--proc", "/proc",
+        "--tmpfs", "/tmp",
+        "--ro-bind", agy, agy,
+        *link,
+        "--bind", str(home), str(home),
+        "--ro-bind", SANDBOX, WORK,
+        "--chdir", WORK,
+        "--setenv", "HOME", str(home),
+        "--setenv", "PATH", f"{found.parent}:/usr/bin",  # 실행기가 agy 를 이름으로 부른다
+        "--unshare-all",
+        "--share-net",
+        "--die-with-parent",
+        "--new-session",
+    ]
+    return wrapper, ["--settings", json.dumps(isolated_settings(home))]
+
+
 def bwrap_prefix(home: Path, vault: Path, agy_binary: str, shared: Path | None = None) -> list[str]:
     """agy 를 감쌀 bwrap 인자. 실제 홈은 tmpfs 로 가리고 필요한 경로만 다시 붙인다."""
     real_home = Path("~").expanduser()

@@ -88,7 +88,7 @@ async def test_dm_login_flow_is_not_logged(settings, users, monkeypatch, tmp_pat
     redirect = "<http://localhost:8765/?state=s&amp;code=4/abc&amp;scope=x>"
     await a.on_event({**dm, "ts": "2", "text": redirect})
     user, url, token = calls["finish"]
-    assert user == "엄마" and url == "http://localhost:8765/?state=s&code=4/abc&scope=x"
+    assert user == "엄마" and login.normalize_redirect(url) == "https://localhost:8765/?state=s&code=4/abc&scope=x"
     assert token == users.by_name("엄마").google_token
     assert "✅ Google 연결 완료" in client.posts[-1]["text"]
 
@@ -130,3 +130,26 @@ def test_health_reports_family_login_state(users):  # noqa: F811
 
 def test_users_without_yaml_has_no_family(settings, tmp_path):  # noqa: F811
     assert health.check_family(Users.load(settings, tmp_path / "none.yaml")) == []
+
+
+def test_redirect_is_read_leniently():
+    want = "https://localhost:8765/?state=s&code=4/abc&scope=x"
+    for pasted in ("http://localhost:8765/?state=s&code=4/abc&scope=x",
+                   "localhost:8765/?state=s&code=4/abc&scope=x",  # 주소창이 http:// 를 숨긴 경우
+                   "localhost/?state=s&code=4/abc&scope=x",
+                   "<http://localhost:8765/?state=s&amp;code=4/abc&amp;scope=x>",  # Slack 이 감싼 경우
+                   "여기요 http://127.0.0.1:8765/?state=s&code=4/abc&scope=x"):
+        assert login.normalize_redirect(pasted) == want
+    with pytest.raises(ValueError):
+        login.normalize_redirect("localhost/?state=…&iss=https://accounts.goo…&…")
+
+
+async def test_truncated_redirect_gets_copy_help(settings, users, monkeypatch, fake_agy):  # noqa: F811
+    client = FakeClient()
+    a = Agent(replace(settings, agy_bin=fake_agy), Store(":memory:"), client, users, run=FakeRunner())
+    monkeypatch.setattr(login, "google_start", lambda state, user: state.update({user: {}}) or "https://accounts.google.com/x")
+    dm = {"user": FAM_ID, "channel": "D2", "channel_type": "im"}
+    await a.on_event({**dm, "ts": "1", "text": "구글 로그인"})
+    await a.on_event({**dm, "ts": "2", "text": "localhost/?state=…&iss=https://accounts.goo…&…"})
+    assert "code=" in client.posts[-1]["text"] and "주소창" in client.posts[-1]["text"]
+    assert "엄마" in a.google_logins and a.queues == {}  # 대기 상태 유지, AI 에게 넘기지 않는다

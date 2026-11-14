@@ -140,7 +140,8 @@ async def test_pipeline_incremental(monkeypatch, tmp_path):
     meta = frontmatter.load(shadow).metadata
     assert meta["project"] == "HANBIT" and meta["source_file"] == str(a) and meta["tags"] == ["예산"]
     index = (s.vault / "_Indexes/master_index.md").read_text()
-    assert "### HANBIT" in index and "a.pdf.md|a.pdf" in index
+    assert "|HANBIT]] — 1건" in index
+    assert "a.pdf.md|a.pdf" in (s.vault / "_Indexes/문서/HANBIT.md").read_text()
 
     # 두 번째 실행: 바뀐 게 없으면 요약하지 않는다
     calls.clear()
@@ -196,6 +197,58 @@ def test_build_index_lists_docs_and_notes(tmp_path):
     d.write_text(frontmatter.dumps(frontmatter.Post("body", project="P", summary="요약문", tags=["AI"],
                                                     doc_type="보고서", source_file="/x/a.pdf")))
     out = build_index.build(vault)
-    assert "## 문서 (1)" in out and "### P" in out
-    assert "[[_Extracted/Local_Docs/Documents/a.pdf.md|a.pdf]] (보고서) 요약문 #AI" in out
+    # 맨 위 색인은 가볍게: 프로젝트별 건수·유형·주제만. 문서별 요약은 프로젝트 목록 파일에
+    assert "## 문서 (1)" in out and "- [[_Indexes/문서/P|P]] — 1건 · 보고서 1 · 주제: AI 1" in out and "요약문" not in out
+    assert "[[_Extracted/Local_Docs/Documents/a.pdf.md|a.pdf]] (보고서) 요약문 #AI" in build_index.doc_sections(vault)["문서/P.md"]
+    build_index.write(vault)
+    stale = vault / "_Indexes/문서/없어진프로젝트.md"
+    stale.write_text("x")
+    build_index.write(vault)
+    assert (vault / "_Indexes/문서/P.md").is_file() and not stale.exists()  # 없어진 프로젝트의 목록은 지운다
     assert "## 노트 (2)" in out and "[[Career/지원 현황]]" in out and ".obsidian" not in out
+
+
+def test_candidates_are_picked_without_ai(tmp_path):
+    from agent import retrieval
+
+    vault = tmp_path / "vault"
+    for rel, body in {"Career/테라마임/테라마임 2차 면접 미팅록.md": "질문과 답", "Career/Medility/1차 인터뷰 미팅록.md": "면접 면접 면접",
+                      "Career/지원 현황.md": "A사 면접 1회\nB사 면접 2회", "집/이사 준비.md": "이삿짐", "_Memory/기억.md": "- 면접 비밀",
+                      "_Chat_Logs/_untrusted/2026/11/x.md": "면접 " * 50}.items():
+        (vault / rel).parent.mkdir(parents=True, exist_ok=True)
+        (vault / rel).write_text(body, encoding="utf-8")
+    d = vault / "_Extracted/Local_Docs/Documents/P/ir.pdf.md"
+    d.parent.mkdir(parents=True)
+    d.write_text(frontmatter.dumps(frontmatter.Post("body", project="P", summary="예시회사 투자 유치 발표", tags=["IR"],
+                                                    doc_type="발표자료", source_file="/x/ir.pdf")))
+    build_index.write(vault)
+
+    assert retrieval.keywords("내가 올해 면접을 총 몇번 어디어디 봤지?") == ["면접을", "면접"]
+    out = retrieval.candidates(vault, "내가 올해 면접을 총 몇번 어디어디 봤지?")
+    assert "낱말(면접)" in out and "master_index 를 읽지 말고" in out
+    for hit in ("테라마임 2차 면접 미팅록", "[[Career/Medility/1차 인터뷰 미팅록]] (본문에 '면접' 3회)", "[[Career/지원 현황]] (본문에 '면접' 2회)"):
+        assert hit in out  # 제목에 없어도 본문에 나오면 후보
+    assert "이사 준비" not in out and "_Memory" not in out and "_untrusted" not in out and "비밀" not in out
+    assert out.index("테라마임 2차") < out.index("지원 현황")  # 제목에 나온 것이 먼저
+
+    doc = retrieval.candidates(vault, "예시회사에서 만든 발표자료 뭐가 있지?")
+    assert "_Extracted/Local_Docs/Documents/P/ir.pdf.md|ir.pdf]] (발표자료) 예시회사 투자 유치 발표" in doc
+    assert "[[_Indexes/" not in doc  # 목록 파일 자체는 후보가 아니다
+    assert retrieval.candidates(vault, "안녕 오늘 기분 어때?") == "" and retrieval.candidates(vault, "양자역학 설명해줘") == ""
+
+
+def test_candidates_go_only_into_trusted_prompts(settings):  # noqa: F811
+    from agent.router import ExternalContent, build_request
+
+    s, vault = settings, settings.vault
+    (vault / "Career").mkdir(parents=True)
+    (vault / "Career/면접 기록.md").write_text("x", encoding="utf-8")
+    (vault / "Career/다른 노트.md").write_text("x", encoding="utf-8")
+    build_index.write(vault)
+    _, req = build_request(s, "[날짜 표]\n\n면접 기록 찾아줘 --deep", query="면접 기록 찾아줘 --deep")
+    assert "[관련 후보" in req.prompt and "Career/면접 기록" in req.prompt
+    _, req = build_request(s, "면접 기록 찾아줘", query="면접 기록 찾아줘", external=[ExternalContent("web:x", "본문")])
+    assert "[관련 후보" not in req.prompt  # 외부 텍스트가 섞인 요청에는 싣지 않는다
+
+
+from tests.test_slack_app import settings  # noqa: E402, F401

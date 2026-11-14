@@ -37,6 +37,26 @@ async def test_agy_untrusted_rejected():
     assert not r.ok and "untrusted" in r.error
 
 
+def test_agy_isolated_untrusted_stages_images_and_long_prompts(tmp_path):
+    """격리 래퍼가 있을 때만 agy 가 외부 텍스트를 받는다. 사진·긴 프롬프트는 작업 폴더의 파일로 넘긴다."""
+    from agent.cli_runner import AGY_MAX_PROMPT_BYTES, SANDBOX, WORK, stage_isolated
+
+    wrapper = ["bwrap", "--ro-bind", SANDBOX, WORK]
+    req = CLIRequest(Engine.AGY, "사진을 읽어라", trusted=False, isolated=True, wrapper=wrapper, system_prompt="SYS",
+                     images=[("image/png", b"PNG"), ("image/jpeg", b"JPG")])
+    staged = stage_isolated(req, str(tmp_path))
+    assert staged.wrapper == ["bwrap", "--ro-bind", str(tmp_path), WORK] and staged.images == []
+    assert (tmp_path / "image1.png").read_bytes() == b"PNG" and (tmp_path / "image2.jpg").read_bytes() == b"JPG"
+    assert f"{WORK}/image1.png" in staged.prompt and f"{WORK}/image2.jpg" in staged.prompt
+    cmd, stdin = build_command(staged, "agy")
+    assert stdin is None and cmd[-1].startswith("SYS\n\n사진을 읽어라")
+    long = stage_isolated(CLIRequest(Engine.AGY, "가" * AGY_MAX_PROMPT_BYTES, trusted=False, isolated=True,
+                                     wrapper=wrapper), str(tmp_path))
+    assert "request.txt" in long.prompt and len((tmp_path / "request.txt").read_text()) == AGY_MAX_PROMPT_BYTES
+    with pytest.raises(ValueError):  # 신뢰 경로의 agy 는 사진을 받지 않는다
+        build_command(CLIRequest(Engine.AGY, "hi", images=[("image/png", b"x")]), "agy")
+
+
 def test_build_claude_untrusted_disables_tools_and_uses_stdin():
     cmd, stdin = build_command(CLIRequest(Engine.CLAUDE, "hi", trusted=False), "claude")
     i = cmd.index("--tools")

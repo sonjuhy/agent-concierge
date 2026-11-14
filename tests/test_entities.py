@@ -79,7 +79,8 @@ def test_entity_notes_and_index(tmp_path):
     build_index.write(vault)
     index = (vault / "_Indexes/master_index.md").read_text()
     assert "- [[_Entities/프로젝트/HANBIT|HANBIT]] — 한빛상사\n  - [[_Entities/프로젝트/Rocket|Rocket]]" in index
-    assert "### Rocket (상위: HANBIT)" in index and "내메모" not in index  # _Entities 는 노트 목록에서 뺀다
+    assert "|Rocket]] (상위: HANBIT) — " in index and "내메모" not in index
+    assert "# 문서 — Rocket (상위: HANBIT)" in (vault / "_Indexes/문서/Rocket.md").read_text()  # _Entities 는 노트 목록에서 뺀다
 
 
 def test_entity_fields_normalized_to_registry(tmp_path):
@@ -121,4 +122,4 @@ def test_authored_issued_and_candidates(tmp_path):
     (vault / "_Indexes").mkdir()
     (vault / "_Indexes/ontology_schema.yaml").write_text(ONTO, encoding="utf-8")
     build_index.write(vault)
-    assert "(발표자료 · 작성: 나)" in (vault / "_Indexes/master_index.md").read_text()
+    assert "(발표자료 · 작성: 나)" in "".join(p.read_text() for p in (vault / "_Indexes/문서").glob("*.md"))

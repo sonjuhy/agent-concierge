@@ -85,6 +85,7 @@ async def test_reminder_job_skips_done_and_has_button(env):  # noqa: F811
 async def test_briefing_section(env):  # noqa: F811
     _, _, store = env
     todos = TodoStore(store.db)
+    assert scheduler.todo_section(None).startswith("### 할 일\n없음")  # 비어 있어도 섹션은 보인다
     today = datetime.now(KST).date()
     todos.add("지난 것", (today - timedelta(days=1)).isoformat(), "owner")
     todos.add("오늘", today.isoformat(), "owner")

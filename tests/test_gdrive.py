@@ -44,4 +44,5 @@ def test_sync_new_unchanged_updated_deleted(tmp_path):
     assert c["deleted"] == 1 and not (vault / "_Extracted/GDrive/d1.md").exists()
 
     index = build_index.build(vault)
-    assert f"### {gdrive.PROJECT}" in index and "_Extracted/GDrive/d2.md|d2.md" in index
+    section = build_index.doc_sections(vault)[f"문서/{build_index._section_name(gdrive.PROJECT)}.md"]
+    assert f"|{gdrive.PROJECT}]] — " in index and "_Extracted/GDrive/d2.md|d2.md" in section

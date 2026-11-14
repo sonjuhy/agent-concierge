@@ -1,16 +1,18 @@
 """Google Calendar / Gmail 호출. AI 가 아니라 Python 이 직접 부른다.
 
 읽기(일정 조회, 메일 목록)는 바로 실행하고, 쓰기(일정 추가, 메일 초안)는 Slack 승인 뒤에만 실행한다
-(승인 흐름은 agent.actions). 메일 발송·일정 수정/삭제는 아직 제공하지 않는다.
+(승인 흐름은 agent.actions). 일정 수정·삭제도 승인 뒤에만 한다. 메일 발송은 제공하지 않는다.
 """
 
 from __future__ import annotations
 
 import base64
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from email.message import EmailMessage
 from email.utils import parsedate_to_datetime
+from html import unescape
 from pathlib import Path
 
 from googleapiclient.discovery import build
@@ -31,6 +33,17 @@ class Event:
     location: str = ""
     link: str = ""
     calendar: str = ""  # 기본 캘린더가 아니면 캘린더 이름
+    id: str = ""
+    calendar_id: str = "primary"
+
+
+@dataclass(frozen=True)
+class Contact:
+    name: str
+    emails: tuple[str, ...] = ()
+    phones: tuple[str, ...] = ()
+    birthday: tuple[int, int] | None = None  # (월, 일)
+    org: str = ""
 
 
 @dataclass(frozen=True)
@@ -58,8 +71,28 @@ class GoogleApi:
     def list_events(self, start: datetime, end: datetime, max_results: int = 50) -> list[Event]:
         return list_events(start, end, max_results, token_file=self.token_file)
 
-    def create_event(self, summary: str, start: datetime, end: datetime, location: str = "", description: str = "") -> Event:
-        return create_event(summary, start, end, location, description, token_file=self.token_file)
+    def create_event(self, summary: str, start: datetime, end: datetime, location: str = "", description: str = "",
+                     calendar_id: str = "primary") -> Event:
+        return create_event(summary, start, end, location, description, token_file=self.token_file,
+                            calendar_id=calendar_id)
+
+    def writable_calendars(self) -> list[tuple[str, str]]:
+        return writable_calendars(token_file=self.token_file)
+
+    def mail_body(self, msg_id: str, max_chars: int = 4000) -> str:
+        return mail_body(msg_id, max_chars, token_file=self.token_file)
+
+    def list_contacts(self) -> list[Contact]:
+        return list_contacts(token_file=self.token_file)
+
+    def create_contact(self, name: str, phone: str = "", email: str = "", org: str = "") -> None:
+        create_contact(name, phone, email, org, token_file=self.token_file)
+
+    def update_event(self, calendar_id: str, event_id: str, **changes) -> Event:
+        return update_event(calendar_id, event_id, token_file=self.token_file, **changes)
+
+    def delete_event(self, calendar_id: str, event_id: str) -> None:
+        delete_event(calendar_id, event_id, token_file=self.token_file)
 
     def list_mail(self, query: str, max_results: int = 20) -> list[Mail]:
         return list_mail(query, max_results, token_file=self.token_file)
@@ -68,15 +101,15 @@ class GoogleApi:
         return create_draft(to, subject, body, token_file=self.token_file)
 
 
-def _parse_event(e: dict, calendar: str = "") -> Event:
+def _parse_event(e: dict, calendar: str = "", calendar_id: str = "primary") -> Event:
     s, en = e.get("start", {}), e.get("end", {})
     if "dateTime" in s:
         start = datetime.fromisoformat(s["dateTime"]).astimezone(KST)
         end = datetime.fromisoformat(en["dateTime"]).astimezone(KST) if "dateTime" in en else None
         return Event(e.get("summary") or "(제목 없음)", start, end, f"{start:%Y-%m-%d}", False,
-                     e.get("location") or "", e.get("htmlLink") or "", calendar)
+                     e.get("location") or "", e.get("htmlLink") or "", calendar, e.get("id") or "", calendar_id)
     return Event(e.get("summary") or "(제목 없음)", None, None, s.get("date", ""), True,
-                 e.get("location") or "", e.get("htmlLink") or "", calendar)
+                 e.get("location") or "", e.get("htmlLink") or "", calendar, e.get("id") or "", calendar_id)
 
 
 def visible_calendars(service) -> list[tuple[str, str]]:
@@ -100,6 +133,13 @@ def visible_calendars(service) -> list[tuple[str, str]]:
     return out or [("primary", "")]
 
 
+def writable_calendars(token_file: Path | None = None) -> list[tuple[str, str]]:
+    """내가 일정을 넣을 수 있는 캘린더들 (id, 이름). 기본 캘린더는 빼고 공유·보조 캘린더만."""
+    items = _service("calendar", "v3", token_file).calendarList().list(showHidden=False).execute().get("items", [])
+    return [(c["id"], c.get("summaryOverride") or c.get("summary") or c["id"]) for c in items
+            if c.get("accessRole") in ("owner", "writer") and not c.get("primary") and not c.get("deleted")]
+
+
 def list_events(start: datetime, end: datetime, max_results: int = 50, token_file: Path | None = None) -> list[Event]:
     service = _service("calendar", "v3", token_file)
     events: list[Event] = []
@@ -110,7 +150,7 @@ def list_events(start: datetime, end: datetime, max_results: int = 50, token_fil
                   singleEvents=True, orderBy="startTime", maxResults=max_results)
             .execute().get("items", [])
         )
-        events += [_parse_event(e, name) for e in items if e.get("status") != "cancelled"]
+        events += [_parse_event(e, name, cal_id) for e in items if e.get("status") != "cancelled"]
     # 종일 일정이 먼저, 그다음 시작 시각 순
     return sorted(events, key=lambda ev: (ev.start_date, not ev.all_day, ev.start or start))
 
@@ -138,7 +178,7 @@ def format_events(events: list[Event], start: datetime, end: datetime) -> str:
 
 
 def create_event(summary: str, start: datetime, end: datetime, location: str = "", description: str = "",
-                 token_file: Path | None = None) -> Event:
+                 token_file: Path | None = None, calendar_id: str = "primary") -> Event:
     body = {
         "summary": summary,
         "start": {"dateTime": start.isoformat(), "timeZone": "Asia/Seoul"},
@@ -148,7 +188,28 @@ def create_event(summary: str, start: datetime, end: datetime, location: str = "
         body["location"] = location
     if description:
         body["description"] = description
-    return _parse_event(_service("calendar", "v3", token_file).events().insert(calendarId="primary", body=body).execute())
+    svc = _service("calendar", "v3", token_file)
+    return _parse_event(svc.events().insert(calendarId=calendar_id, body=body).execute(), calendar_id=calendar_id)
+
+
+def update_event(calendar_id: str, event_id: str, summary: str | None = None, start: datetime | None = None,
+                 end: datetime | None = None, location: str | None = None, token_file: Path | None = None) -> Event:
+    """준 값만 바꾼다. 반복 일정은 그 회차만 바뀐다 (조회가 회차 단위라서)."""
+    body: dict = {}
+    if summary:
+        body["summary"] = summary
+    if start and end:  # date: None 은 종일 일정을 시각 있는 일정으로 바꿀 때 필요하다
+        body["start"] = {"dateTime": start.isoformat(), "timeZone": "Asia/Seoul", "date": None}
+        body["end"] = {"dateTime": end.isoformat(), "timeZone": "Asia/Seoul", "date": None}
+    if location:
+        body["location"] = location
+    svc = _service("calendar", "v3", token_file)
+    return _parse_event(svc.events().patch(calendarId=calendar_id, eventId=event_id, body=body).execute(),
+                        calendar_id=calendar_id)
+
+
+def delete_event(calendar_id: str, event_id: str, token_file: Path | None = None) -> None:
+    _service("calendar", "v3", token_file).events().delete(calendarId=calendar_id, eventId=event_id).execute()
 
 
 def _header(msg: dict, name: str) -> str:
@@ -171,6 +232,63 @@ def list_mail(query: str, max_results: int = 20, token_file: Path | None = None)
             date = ""
         out.append(Mail(m["id"], _header(msg, "From"), _header(msg, "Subject"), date, msg.get("snippet", "")))
     return out
+
+
+def list_contacts(token_file: Path | None = None) -> list[Contact]:
+    """내 Google 연락처 전부 (이름 있는 것만)."""
+    people = _service("people", "v1", token_file).people().connections()
+    out, token = [], None
+    while True:
+        resp = people.list(resourceName="people/me", pageSize=1000, pageToken=token,
+                           personFields="names,emailAddresses,phoneNumbers,birthdays,organizations").execute()
+        for p in resp.get("connections", []):
+            name = next((n.get("displayName") for n in p.get("names", []) if n.get("displayName")), "")
+            if not name:
+                continue
+            date = next((b["date"] for b in p.get("birthdays", []) if b.get("date", {}).get("month")), None)
+            out.append(Contact(
+                name, tuple(e["value"] for e in p.get("emailAddresses", []) if e.get("value")),
+                tuple(n["value"] for n in p.get("phoneNumbers", []) if n.get("value")),
+                (date["month"], date["day"]) if date and date.get("day") else None,
+                next((o.get("name") or "" for o in p.get("organizations", [])), "")))
+        token = resp.get("nextPageToken")
+        if not token:
+            return out
+
+
+def create_contact(name: str, phone: str = "", email: str = "", org: str = "", token_file: Path | None = None) -> None:
+    body: dict = {"names": [{"givenName": name}]}
+    if phone:
+        body["phoneNumbers"] = [{"value": phone}]
+    if email:
+        body["emailAddresses"] = [{"value": email}]
+    if org:
+        body["organizations"] = [{"name": org}]
+    _service("people", "v1", token_file).people().createContact(body=body).execute()
+
+
+def _plain_text(payload: dict) -> str:
+    """메일 본문에서 text/plain 을 먼저, 없으면 text/html 을 태그만 걷어내고 쓴다."""
+    found: dict[str, str] = {}
+
+    def walk(part: dict) -> None:
+        data = part.get("body", {}).get("data")
+        mime = part.get("mimeType", "")
+        if data and mime in ("text/plain", "text/html") and mime not in found:
+            found[mime] = base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)).decode("utf-8", "replace")
+        for p in part.get("parts") or []:
+            walk(p)
+
+    walk(payload)
+    if "text/plain" in found:
+        return found["text/plain"]
+    html = re.sub(r"(?is)<(script|style).*?</\1>", " ", found.get("text/html", ""))
+    return unescape(re.sub(r"<[^>]+>", " ", html))
+
+
+def mail_body(msg_id: str, max_chars: int = 4000, token_file: Path | None = None) -> str:
+    msg = _service("gmail", "v1", token_file).users().messages().get(userId="me", id=msg_id, format="full").execute()
+    return re.sub(r"[ \t\r]+", " ", re.sub(r"\n\s*\n+", "\n", _plain_text(msg.get("payload", {})))).strip()[:max_chars]
 
 
 def create_draft(to: str, subject: str, body: str, token_file: Path | None = None) -> str:

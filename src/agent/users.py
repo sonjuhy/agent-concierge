@@ -92,3 +92,95 @@ class Users:
                 u.vault.mkdir(parents=True, exist_ok=True)
         shared = data.get("shared")
         return cls(tuple(users), Path(shared).expanduser() if shared else None)
+
+
+# ---- 가족 추가·삭제 (서버에서 실행하거나, 소유자가 봇 DM 에서 `가족 추가 이름 @멘션`) ----
+#   uv run python -m agent.users list
+#   uv run python -m agent.users add <이름> <Slack 멤버 ID>
+#   uv run python -m agent.users remove <이름>
+SLACK_ID_RE = r"[UW][A-Z0-9]{8,}"
+OWNER_NAME = "owner"  # 1인 구성 때의 이름. 바꾸면 기존 할 일·예약이 다른 사람 것으로 보인다
+
+
+def _read(path: Path) -> dict:
+    return (yaml.safe_load(path.read_text(encoding="utf-8")) or {}) if path.exists() else {}
+
+
+def _write(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+
+
+def check_family(name: str, slack_id: str, path: Path = USERS_FILE) -> None:
+    """추가할 수 없는 이름·ID 면 ValueError (파일은 건드리지 않는다)."""
+    import re
+
+    if not re.fullmatch(SLACK_ID_RE, slack_id):
+        raise ValueError(f"Slack 멤버 ID 모양이 아닙니다 (예: U0ABC12345): {slack_id}")
+    if not name or name == OWNER_NAME or name.startswith(".") or len(name) > 30 or re.search(r"[/\\\s<>@|:*`]", name):
+        raise ValueError("이름은 띄어쓰기·기호 없이 30자 안으로 적어 주세요 (폴더 이름으로 씁니다)")
+    owner_id = os.environ.get("SLACK_ALLOWED_USER_ID", "")
+    users = _read(path).get("users") or [{"name": OWNER_NAME, "slack_id": owner_id}]
+    if any(u["name"] == name or str(u.get("slack_id")) == slack_id for u in users):
+        raise ValueError("이미 있는 이름이거나 이미 등록된 사람입니다")
+
+
+def add_family(name: str, slack_id: str, path: Path = USERS_FILE, owner_id: str | None = None) -> None:
+    """가족 한 명을 목록에 넣는다. 목록 파일이 없으면 지금의 1인 구성(소유자)을 먼저 적는다."""
+    name, slack_id = name.strip(), slack_id.strip()
+    check_family(name, slack_id, path)
+    data = _read(path)
+    users = data.setdefault("users", [])
+    if not users:
+        owner_id = owner_id if owner_id is not None else os.environ.get("SLACK_ALLOWED_USER_ID", "")
+        if not owner_id:
+            raise ValueError(".env 의 SLACK_ALLOWED_USER_ID 가 비어 있어 소유자를 적을 수 없습니다")
+        users.append({"name": OWNER_NAME, "slack_id": owner_id, "role": "owner"})
+    users.append({"name": name, "slack_id": slack_id, "role": "family"})
+    _write(path, data)
+
+
+def remove_family(name: str, path: Path = USERS_FILE) -> bool:
+    """목록에서만 뺀다. 그 사람의 폴더·로그인 정보는 지우지 않는다."""
+    data = _read(path)
+    users = data.get("users") or []
+    kept = [u for u in users if not (u["name"] == name and u.get("role", "family") != "owner")]
+    if len(kept) == len(users):
+        return False
+    data["users"] = kept
+    _write(path, data)
+    return True
+
+
+def _main(argv: list[str]) -> int:
+    from agent.config import load_dotenv
+
+    load_dotenv(ROOT / ".env")
+    cmd = argv[0] if argv else "list"
+    try:
+        if cmd == "add" and len(argv) == 3:
+            add_family(argv[1], argv[2])
+            print(f"추가했습니다: {argv[1]}\n1) 봇 재시작: systemctl --user restart agent\n"
+                  f"2) {argv[1]} 님이 Slack 에서 봇에게 DM 으로 `도움말` 을 보내고 안내대로 로그인")
+        elif cmd == "remove" and len(argv) == 2:
+            print("뺐습니다 (폴더·로그인 정보는 그대로). 봇을 재시작하세요." if remove_family(argv[1]) else "그런 가족이 없습니다.")
+        elif cmd == "list":
+            users = _read(USERS_FILE).get("users") or []
+            print("\n".join(f"{u['name']}\t{u.get('role', 'family')}\t{u.get('slack_id')}" for u in users)
+                  or "users.yaml 이 없습니다 (1인 구성).")
+        else:
+            print("사용법: python -m agent.users [list | add <이름> <Slack 멤버 ID> | remove <이름>]")
+            return 2
+    except ValueError as e:
+        print(f"실패: {e}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(_main(sys.argv[1:]))

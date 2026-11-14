@@ -21,6 +21,7 @@ oauth_config:
       - im:read
       - im:write
       - reactions:write     # 처리 중(⏳)/완료(✅) 표시
+      - files:read          # DM 에 올린 사진 읽기 (영수증·명함·안내문)
 settings:
   event_subscriptions:
     bot_events:

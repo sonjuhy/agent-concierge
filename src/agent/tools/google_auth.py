@@ -28,6 +28,7 @@ SCOPES = [
     "https://www.googleapis.com/auth/calendar.events",
     "https://www.googleapis.com/auth/gmail.readonly",
     "https://www.googleapis.com/auth/gmail.compose",
+    "https://www.googleapis.com/auth/contacts",  # 생일·이름으로 주소 찾기, 명함 저장 (승인 후)
 ]
 
 
@@ -60,7 +61,12 @@ def load_credentials(token_file: Path = TOKEN_FILE) -> Credentials:
     """
     if not token_file.exists():
         raise NotAuthorized("Google 로그인이 필요합니다. 봇에게 'Google 로그인'이라고 보내 주세요.")
-    creds = Credentials.from_authorized_user_file(str(token_file), SCOPES)
+    # 토큰이 실제로 받은 권한만 요청한다. 코드에 권한을 추가한 뒤 재로그인 전이면, 없는 권한까지 넣어 갱신하다
+    # invalid_scope 로 기존 기능(일정·메일)까지 끊기기 때문이다. 빠진 권한은 missing_scopes 가 알려 준다
+    import json
+
+    granted = json.loads(token_file.read_text(encoding="utf-8")).get("scopes") or SCOPES
+    creds = Credentials.from_authorized_user_file(str(token_file), [s for s in SCOPES if s in granted] or granted)
     if creds.valid:
         return creds
     if creds.expired and creds.refresh_token:

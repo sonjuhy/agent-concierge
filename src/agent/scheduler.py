@@ -8,6 +8,9 @@
   (가족) 오늘 일정 + 안 읽은 메일 목록 (LLM 없음)
 - reminder / repeat: 지정 시각 1회 / 반복 — "⏰ 알림: …"
 - mail_watch: N분마다 Gmail 검색식의 새 메일을 발신자·제목만 알림 (LLM 미사용)
+- routine: 지정 시각 1회 / 반복 — 요청문을 대화 대기열에 넣어 AI 가 매번 새로 처리한다 (대화와 같은 경로·같은 제한)
+- 먼저 말 걸기 (id=sys:…, 목록·취소 대상이 아님): 5분마다 30분 안에 시작하는 일정 알림, 매일 저녁 오늘까지인 할 일 점검.
+  둘 다 LLM 미사용이고 밤(QUIET_HOURS)에는 보내지 않는다
 
 멀티 사용자: 각 잡은 kwargs["user"] 에 주인 이름을 갖고, 그 사람의 DM 으로 보낸다. user 가 없는 잡(멀티 사용자
 이전에 만든 것 포함)은 소유자 것이다. 잡 함수는 피클 가능한 모듈 함수여야 해서, 실행에 필요한 객체는 RUNTIME 에 둔다.
@@ -17,6 +20,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import re
 import sqlite3
 import uuid
 from dataclasses import dataclass, field
@@ -30,11 +35,13 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
-from agent import health
+from agent import health, weather
+from agent.memory import Prefs
 from agent.cli_runner import run_cli
 from agent.config import Settings
 from agent.context import KST
-from agent.router import ExternalContent, build_request
+from agent.agy_profile import NotLoggedIn
+from agent.router import ExternalContent, binary_for, build_request
 from agent.sessions import Store
 from agent import todos as todo_mod
 from agent.tools import google
@@ -46,6 +53,16 @@ log = logging.getLogger(__name__)
 BRIEFING_ID = "daily_briefing"
 DEFAULT_BRIEFING_TIME = "07:30"
 MIN_WATCH_MINUTES = 5
+
+SYSTEM_PREFIX = "sys:"  # 시스템 잡: 사용자의 예약 목록·취소 대상에서 뺀다
+HEARTBEAT_MINUTES = 5
+EVENT_LEAD_MINUTES = 30
+DEFAULT_EVENING_TIME = "18:00"
+QUIET_HOURS = (22, 7)  # 22:00~07:00 에는 먼저 말 걸지 않는다
+
+NOTIFIED_SCHEMA = """
+CREATE TABLE IF NOT EXISTS proactive_notified (key TEXT PRIMARY KEY, at REAL NOT NULL);
+"""
 
 SEEN_SCHEMA = """
 CREATE TABLE IF NOT EXISTS mail_watch_seen (job_id TEXT NOT NULL, msg_id TEXT NOT NULL, PRIMARY KEY (job_id, msg_id));
@@ -60,6 +77,8 @@ class Runtime:
     users: Users
     dm_channels: dict[str, str] = field(default_factory=dict)
     apis: dict[str, Any] = field(default_factory=dict)  # 사용자 이름 → Google 호출 (소유자는 google 모듈)
+    sched: Any = None  # 이 런타임의 AsyncIOScheduler (주간 점검이 등록된 예약을 볼 때 쓴다)
+    submit: Any = None  # async (channel, ts, text, user) — 정기 업무를 대화 대기열에 넣는다 (Agent.submit)
 
     def user(self, name: str | None) -> User:
         return self.users.by_name(name) or self.users.owner
@@ -89,7 +108,7 @@ def jobs_of(sched: AsyncIOScheduler | None, user: str | None) -> list:
     """user 의 잡만. user=None 이면 전부 (1인 구성)."""
     if sched is None:
         return []
-    jobs = sched.get_jobs()
+    jobs = [j for j in sched.get_jobs() if not j.id.startswith(SYSTEM_PREFIX)]
     return jobs if user is None else [j for j in jobs if owner_of(j) == user]
 
 
@@ -132,40 +151,82 @@ async def job_briefing(user: str | None = None) -> None:
         if bad:
             parts.append("### ⚠️ 점검 필요\n" + health.format_checks(bad))
 
+    prefs = Prefs(u.vault)  # 사람별 설정: 빼기로 한 항목은 가져오지도 않는다
+    if prefs.shows("날씨") and (forecast := await asyncio.to_thread(weather.section, weather_place(user))):
+        parts.append(forecast)
+
     tainted = None
     try:
         start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        events = await asyncio.to_thread(api.list_events, start, start + timedelta(days=1))
-        parts.append("### 오늘 일정\n" + google.format_events(events, start, start + timedelta(days=1)))
-        mails = await asyncio.to_thread(api.list_mail, "is:unread newer_than:1d", 15)
-        if mails and u.is_owner:
+        if prefs.shows("일정"):
+            events = await asyncio.to_thread(api.list_events, start, start + timedelta(days=1))
+            parts.append("### 오늘 일정\n" + google.format_events(events, start, start + timedelta(days=1)))
+        mails = await asyncio.to_thread(api.list_mail, "is:unread newer_than:1d", 15) if prefs.shows("메일") else None
+        if mails is None:
+            pass
+        elif mails:  # 소유자: 도구 없는 claude / 가족: 자기 agy 계정의 격리된 Gemini(아르곤)가 요약
             listing = "\n".join(f"- {m.sender} | {m.subject} | {m.snippet}" for m in mails)
-            _, req = build_request(rt.settings, "지난 하루 동안 온 안 읽은 메일 중 중요해 보이는 것을 3줄 이내로 요약해줘.",
-                                   external=[ExternalContent("gmail:briefing", listing)])
-            r = await run_cli(req, binary=rt.settings.claude_bin)
-            parts.append(f"### 안 읽은 메일 {len(mails)}통\n" + (r.text if r.ok else f"요약 실패: {r.error}"))
-            tainted = "briefing mail"
-        elif mails:  # 가족: AI 가 메일을 읽지 않고 목록만
-            parts.append(f"### 안 읽은 메일 {len(mails)}통\n" + "\n".join(f"- {m.sender} — {m.subject}" for m in mails))
+            summary = None
+            try:
+                mine = u.settings(rt.settings, rt.users.shared)
+                _, req = build_request(mine, "지난 하루 동안 온 안 읽은 메일 중 중요해 보이는 것을 3줄 이내로 요약해줘.",
+                                       external=[ExternalContent("gmail:briefing", listing)])
+                r = await run_cli(req, binary=binary_for(mine, req))
+                summary = r.text if r.ok else (f"요약 실패: {r.error}" if u.is_owner else None)
+            except NotLoggedIn:
+                pass
+            # 가족은 요약이 안 되면(로그인 전·실패) 목록이라도 보여 준다
+            parts.append(f"### 안 읽은 메일 {len(mails)}통\n"
+                         + (summary or "\n".join(f"- {m.sender} — {m.subject}" for m in mails)))
             tainted = "briefing mail"
         else:
             parts.append("### 안 읽은 메일\n지난 하루 동안 없음")
     except NotAuthorized as e:
         parts.append(f"### Google\n연결 안 됨: {e}")
 
-    if section := todo_section(user):
-        parts.append(section)
+    if prefs.shows("할 일"):
+        parts.append(todo_section(user))
+    if prefs.shows("생일") and (birthdays := await birthday_section(api, now.date())):
+        parts.append(birthdays)
 
     if u.is_owner:
         parts.append("### 시스템\n" + ("모두 정상" if not bad else f"{len(checks) - len(bad)}/{len(checks)} 정상"))
     await _post("\n\n".join(parts), tainted, user)
 
 
-def todo_section(user: str | None) -> str | None:
-    """브리핑용: 지난 것·오늘까지인 할 일을 먼저, 나머지는 개수만."""
+BIRTHDAY_DAYS = 7
+
+
+async def birthday_section(api: Any, today) -> str | None:
+    """오늘부터 일주일 안의 연락처 생일. 연락처 권한이 없거나 실패하면 조용히 뺀다."""
+    fetch = getattr(api, "list_contacts", None)
+    if fetch is None:
+        return None
+    try:
+        people = await asyncio.to_thread(fetch)
+    except Exception as e:
+        log.info("birthdays skipped: %s", str(e)[:120])
+        return None
+    soon = []
+    for c in people:
+        if not c.birthday:
+            continue
+        for offset in range(BIRTHDAY_DAYS + 1):
+            d = today + timedelta(days=offset)
+            if (d.month, d.day) == c.birthday:
+                soon.append((offset, d, c.name))
+    if not soon:
+        return None
+    lines = [("🎂 *오늘* " if off == 0 else f"- {d:%m/%d}({google.WEEKDAYS[d.weekday()]}) ") + name
+             for off, d, name in sorted(soon)]
+    return "### 생일\n" + "\n".join(lines)
+
+
+def todo_section(user: str | None) -> str:
+    """브리핑용: 지난 것·오늘까지인 할 일을 먼저, 나머지는 개수만. 없어도 섹션은 보인다."""
     items = todo_mod.TodoStore(_rt().store.db).list(_rt().user(user).name)
     if not items:
-        return None
+        return "### 할 일\n없음 (`내일까지 보고서 제출 할 일 추가해줘` 처럼 추가)"
     today = datetime.now(KST).date()
     urgent = [t for t in items if (d := t.due_date()) and d <= today]
     rest = len(items) - len(urgent)
@@ -196,6 +257,67 @@ async def job_reminder(text: str, user: str | None = None) -> None:
     await _post(f"⏰ 알림: {text}", user=user)
 
 
+async def job_routine(prompt: str, user: str | None = None) -> None:
+    """정기 업무: 머리글을 DM 에 올리고, 그 스레드에서 요청을 일반 대화처럼 처리하게 넘긴다."""
+    rt = _rt()
+    channel = await _dm(user)
+    resp = await rt.client.chat_postMessage(channel=channel, text=f"🗓️ 정기 업무: {prompt}")
+    if rt.submit is None:
+        log.warning("routine skipped (no submit): %s", prompt)
+        return
+    await rt.submit(channel, resp["ts"], prompt, rt.user(user).name)
+
+
+def is_quiet(now: datetime) -> bool:
+    start, end = QUIET_HOURS
+    return now.hour >= start or now.hour < end
+
+
+def _notify_once(db: sqlite3.Connection, key: str) -> bool:
+    """처음 보는 key 면 기록하고 True. 일주일 지난 기록은 지운다."""
+    db.executescript(NOTIFIED_SCHEMA)
+    now = datetime.now(KST).timestamp()
+    with db:
+        db.execute("DELETE FROM proactive_notified WHERE at < ?", (now - 7 * 86400,))
+        cur = db.execute("INSERT OR IGNORE INTO proactive_notified VALUES (?, ?)", (key, now))
+    return cur.rowcount == 1
+
+
+async def job_heartbeat(user: str | None = None) -> None:
+    """곧 시작하는 일정을 한 번씩 알린다 (LLM 미사용)."""
+    rt = _rt()
+    now = datetime.now(KST)
+    if is_quiet(now):
+        return
+    try:
+        events = await asyncio.to_thread(rt.api(user).list_events, now, now + timedelta(minutes=EVENT_LEAD_MINUTES))
+    except NotAuthorized:
+        return  # 연결 끊김은 브리핑·헬스체크가 알린다
+    name = rt.user(user).name
+    for ev in events:
+        if ev.all_day or ev.start is None or ev.start <= now:
+            continue  # 이미 시작한 일정은 알리지 않는다
+        if not _notify_once(rt.store.db, f"{name}:event:{ev.id or ev.summary}:{ev.start.isoformat()}"):
+            continue
+        mins = max(1, round((ev.start - now).total_seconds() / 60))
+        where = f" @ {ev.location}" if ev.location else ""
+        span = f"{ev.start:%H:%M}" + (f"–{ev.end:%H:%M}" if ev.end else "")
+        await _post(f"📅 {mins}분 뒤 일정: *{ev.summary}* ({span}){where}", user=user)
+
+
+async def job_evening(user: str | None = None) -> None:
+    """저녁 점검: 지났거나 오늘까지인 할 일이 남아 있을 때만 한 번 알린다."""
+    rt = _rt()
+    today = datetime.now(KST).date()
+    items = todo_mod.TodoStore(rt.store.db).list(rt.user(user).name)
+    urgent = [t for t in items if (d := t.due_date()) and d <= today]
+    if not urgent:
+        return
+    lines = [todo_mod.line(t, today) for t in urgent]
+    await _post(f"📌 오늘까지인 할 일이 {len(urgent)}개 남았어요\n" + "\n".join(lines)
+                + "\n_끝냈으면 `#번호 했어`, 미루려면 `#번호 내일까지로 바꿔줘`_", user=user)
+
+
 async def job_mail_watch(query: str, label: str, user: str | None = None) -> None:
     rt = _rt()
     db: sqlite3.Connection = rt.store.db
@@ -223,8 +345,9 @@ def create(settings: Settings, client: Any, store: Store, users: Users | str,
         users = Users((User("owner", users, "owner", settings.vault, settings.agy_home, OWNER_GOOGLE_TOKEN),))
     RUNTIME = Runtime(settings, client, store, users)
     jobstores = {"default": SQLAlchemyJobStore(url=f"sqlite:///{jobs_db}")} if jobs_db else {}
-    return AsyncIOScheduler(jobstores=jobstores, timezone=KST,
-                            job_defaults={"coalesce": True, "misfire_grace_time": 3600})
+    RUNTIME.sched = AsyncIOScheduler(jobstores=jobstores, timezone=KST,
+                                     job_defaults={"coalesce": True, "misfire_grace_time": 3600})
+    return RUNTIME.sched
 
 
 def _briefing_id(user: str | None) -> str:
@@ -244,6 +367,77 @@ def set_briefing(sched: AsyncIOScheduler, hhmm: str, user: str | None = None) ->
     sched.add_job(job_briefing, CronTrigger(hour=h, minute=m, timezone=KST), id=_briefing_id(user),
                   kwargs=_kw(owner), name=f"아침 브리핑 매일 {h:02d}:{m:02d}", replace_existing=True)
     return f"아침 브리핑을 매일 {h:02d}:{m:02d}에 보내드릴게요."
+
+
+def weather_place(user: str | None = None) -> str:
+    return Prefs(_rt().user(user).vault).place() or os.environ.get("AGENT_WEATHER_PLACE", "")
+
+
+def apply_prefs(sched: AsyncIOScheduler, user: str | None = None) -> None:
+    """이 사람의 설정(<Vault>/_Memory/설정.md)대로 브리핑·일정 전 알림·저녁 점검 잡을 맞춘다.
+
+    시작할 때, 가족을 추가·삭제했을 때, 설정을 바꿨을 때 부른다. 꺼 둔 것은 재시작 뒤에도 꺼진 채로 남는다."""
+    u = _rt().user(user)
+    prefs = Prefs(u.vault)
+    name = None if u.is_owner else u.name
+    if not prefs.on("briefing"):
+        cancel_job(sched, _briefing_id(u.name))
+    elif t := prefs.time("briefing"):
+        job = sched.get_job(_briefing_id(u.name))
+        if job is None or f"매일 {t}" not in job.name:
+            set_briefing(sched, t, u.name)
+    else:  # 시각을 정한 적이 없으면 지금 등록된 것(또는 서버 기본)을 그대로 둔다
+        ensure_briefing(sched, (os.environ.get("AGENT_BRIEFING_TIME") if u.is_owner else None)
+                        or DEFAULT_BRIEFING_TIME, u.name)
+    if prefs.on("event_alert"):
+        sched.add_job(job_heartbeat, IntervalTrigger(minutes=HEARTBEAT_MINUTES), id=_sys_id("heartbeat", u.name),
+                      kwargs=_kw(name), name="일정 시작 전 알림", replace_existing=True)
+    else:
+        cancel_job(sched, _sys_id("heartbeat", u.name))
+    if prefs.on("evening"):
+        h, m = (int(x) for x in evening_time(u.name).split(":"))
+        sched.add_job(job_evening, CronTrigger(hour=h, minute=m, timezone=KST), id=_sys_id("evening", u.name),
+                      kwargs=_kw(name), name=f"저녁 할 일 점검 매일 {h:02d}:{m:02d}", replace_existing=True)
+    else:
+        cancel_job(sched, _sys_id("evening", u.name))
+
+
+def evening_time(user: str | None = None) -> str:
+    return (Prefs(_rt().user(user).vault).time("evening") or os.environ.get("AGENT_EVENING_TIME")
+            or DEFAULT_EVENING_TIME)
+
+
+def briefing_time(sched: AsyncIOScheduler, user: str | None = None) -> str | None:
+    """지금 등록된 아침 브리핑 시각 HH:MM (꺼져 있으면 None)."""
+    job = sched.get_job(_briefing_id(_rt().user(user).name))
+    m = re.search(r"(\d{2}:\d{2})", job.name) if job else None
+    return m.group(1) if m else None
+
+
+def prune(sched: AsyncIOScheduler) -> int:
+    """시작할 때 한 번: 시스템 잡은 모두 지우고(곧 다시 등록된다), 목록에서 빠진 사용자의 예약도 지운다.
+
+    사용자 이름이 바뀌거나 가족을 뺐을 때 옛 잡이 남아 알림이 두 번 가거나 엉뚱한 사람에게 가는 것을 막는다."""
+    names = {u.name for u in _rt().users.users}
+    gone = [j.id for j in sched.get_jobs()
+            if j.id.startswith(SYSTEM_PREFIX) or (j.kwargs.get("user") and j.kwargs["user"] not in names)]
+    for jid in gone:
+        sched.remove_job(jid)
+    return len(gone)
+
+
+def _sys_id(kind: str, user: str | None) -> str:
+    return f"{SYSTEM_PREFIX}{kind}:{user or _rt().users.owner.name}"
+
+
+def ensure_proactive(sched: AsyncIOScheduler, user: str | None = None, evening: str = DEFAULT_EVENING_TIME) -> None:
+    """먼저 말 걸기 잡을 (다시) 등록한다. 시작할 때마다 불러 설정 변경이 반영되게 한다."""
+    owner = user if user and user != _rt().users.owner.name else None
+    sched.add_job(job_heartbeat, IntervalTrigger(minutes=HEARTBEAT_MINUTES), id=_sys_id("heartbeat", user),
+                  kwargs=_kw(owner), name="일정 시작 전 알림", replace_existing=True)
+    h, m = (int(x) for x in evening.split(":"))
+    sched.add_job(job_evening, CronTrigger(hour=h, minute=m, timezone=KST), id=_sys_id("evening", user),
+                  kwargs=_kw(owner), name=f"저녁 할 일 점검 매일 {h:02d}:{m:02d}", replace_existing=True)
 
 
 def add_reminder(sched: AsyncIOScheduler, when: datetime, text: str, user: str | None = None) -> str:
@@ -286,9 +480,8 @@ def describe_repeat(repeat: str, weekdays: list[str] | None = None, day: int | N
     return f"매월 {day}일"
 
 
-def add_recurring(sched: AsyncIOScheduler, hhmm: str, repeat: str, text: str,
-                  weekdays: list[str] | None = None, day: int | None = None, user: str | None = None) -> str:
-    """반복 알림. repeat: daily | weekdays | weekends | weekly(weekdays 필요) | monthly(day 필요)."""
+def _repeat_trigger(hhmm: str, repeat: str, weekdays: list[str] | None, day: int | None) -> tuple[CronTrigger, str]:
+    """repeat: daily | weekdays | weekends | weekly(weekdays 필요) | monthly(day 필요). (트리거, "매일 08:00") 을 돌려준다."""
     h, m = (int(x) for x in hhmm.split(":"))
     if repeat not in REPEATS:
         raise ValueError(f"알 수 없는 반복: {repeat}")
@@ -299,10 +492,30 @@ def add_recurring(sched: AsyncIOScheduler, hhmm: str, repeat: str, text: str,
         raise ValueError("매월 며칠에 알릴지 알려 주세요.")
     dow = {"weekdays": "mon-fri", "weekends": "sat,sun", "weekly": ",".join(days)}.get(repeat)
     trigger = CronTrigger(hour=h, minute=m, day_of_week=dow, day=day if repeat == "monthly" else None, timezone=KST)
-    label = describe_repeat(repeat, days, day)
+    return trigger, f"{describe_repeat(repeat, days, day)} {h:02d}:{m:02d}"
+
+
+def add_recurring(sched: AsyncIOScheduler, hhmm: str, repeat: str, text: str,
+                  weekdays: list[str] | None = None, day: int | None = None, user: str | None = None) -> str:
+    """반복 알림 (고정 문구)."""
+    trigger, label = _repeat_trigger(hhmm, repeat, weekdays, day)
     jid = f"repeat:{uuid.uuid4().hex[:8]}"
-    sched.add_job(job_reminder, trigger, args=[text], kwargs=_kw(user), id=jid,
-                  name=f"{label} {h:02d}:{m:02d} 알림: {text[:40]}")
+    sched.add_job(job_reminder, trigger, args=[text], kwargs=_kw(user), id=jid, name=f"{label} 알림: {text[:40]}")
+    return jid
+
+
+def add_routine(sched: AsyncIOScheduler, when: datetime, repeat: str, prompt: str,
+                weekdays: list[str] | None = None, day: int | None = None, user: str | None = None) -> str:
+    """정기 업무. repeat=none 이면 when 에 한 번, 아니면 when 의 시각에 반복."""
+    jid = f"routine:{uuid.uuid4().hex[:8]}"
+    if repeat == "none":
+        if when <= datetime.now(KST):
+            raise ValueError("이미 지난 시각입니다.")
+        trigger, label = DateTrigger(run_date=when), f"{when:%m/%d %H:%M}"
+    else:
+        trigger, label = _repeat_trigger(f"{when:%H:%M}", repeat, weekdays, day)
+    sched.add_job(job_routine, trigger, args=[prompt], kwargs=_kw(user), id=jid,
+                  name=f"{label} 정기 업무: {prompt[:40]}")
     return jid
 
 
@@ -335,7 +548,7 @@ def list_jobs(sched: AsyncIOScheduler, user: str | None = None) -> str:
 def remove(sched: AsyncIOScheduler, job_id: str, user: str | None = None) -> bool:
     """본인 잡만 지울 수 있다 (user=None 이면 1인 구성)."""
     job = sched.get_job(job_id)
-    if job is None or (user is not None and owner_of(job) != user):
+    if job is None or job.id.startswith(SYSTEM_PREFIX) or (user is not None and owner_of(job) != user):
         return False
     sched.remove_job(job_id)
     return True
